@@ -58,9 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -136,16 +134,10 @@ fun AlarmListScreen(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                refreshKey++
-                viewModel.rescheduleAll()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    LifecycleResumeEffect(viewModel) {
+        refreshKey++
+        viewModel.rescheduleAll()
+        onPauseOrDispose { viewModel.stopPreview() }
     }
 
     val loaded = alarmState is AlarmLoadState.Ready
@@ -926,11 +918,11 @@ class AlarmListViewModel(application: Application) : AndroidViewModel(applicatio
                 when (state) {
                     is HeadphoneAlarmPlayer.State.Failed -> {
                         _message.value = "试听失败：${state.reason}"
-                        previewingId = -1L
+                        stopPreview()
                     }
 
                     is HeadphoneAlarmPlayer.State.WaitingHeadphone ->
-                        _message.value = "未检测到耳机，试听不会外放：${state.reason}"
+                        _message.value = "试听：${state.reason}"
 
                     is HeadphoneAlarmPlayer.State.Playing -> _message.value = null
                     else -> Unit

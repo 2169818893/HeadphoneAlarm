@@ -79,7 +79,6 @@ class AlarmRingService : Service() {
 
     /** 渐强进度只驱动界面，不重建通知，避免每秒几十次通知刷新 */
     private var volumeProgress: Float = 1f
-    private var lastNotifiedVolume: Float = -1f
 
     override fun onCreate() {
         super.onCreate()
@@ -236,7 +235,6 @@ class AlarmRingService : Service() {
                 )
                 alarm = item
                 volumeProgress = 1f
-                lastNotifiedVolume = -1f
                 acquireWakeLock()
                 publish(item, "准备播放…", viaHeadphone = false, foreground = true)
 
@@ -299,8 +297,8 @@ class AlarmRingService : Service() {
      * 按 1% 粒度节流，避免 20Hz 的回调把主线程刷爆。
      */
     private fun handleVolumeProgress(progress: Float) {
-        if (progress < 1f && progress - lastNotifiedVolume < VOLUME_UI_STEP) return
-        lastNotifiedVolume = progress
+        // 只合并向上的小幅更新，断线时归零必须立即生效。
+        if (progress > volumeProgress && progress < 1f && progress - volumeProgress < VOLUME_UI_STEP) return
         volumeProgress = progress
         val current = _state.value ?: return
         _state.value = current.copy(volumeProgress = progress)
@@ -353,7 +351,7 @@ class AlarmRingService : Service() {
             viaHeadphone = viaHeadphone,
             snoozeMinutes = item.snoozeMinutes,
             volumeProgress = volumeProgress,
-            rampSeconds = item.volumeRampSeconds,
+            rampSeconds = if (player.currentState is HeadphoneAlarmPlayer.State.Playing) item.volumeRampSeconds else 0,
             maxVolumePercent = item.maxVolumePercent
         )
         val notification = buildNotification(item, status)

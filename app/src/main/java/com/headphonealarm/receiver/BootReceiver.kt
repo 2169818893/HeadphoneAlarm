@@ -1,5 +1,6 @@
 package com.headphonealarm.receiver
 
+import android.app.AlarmManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,7 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
- * 开机、应用更新或系统时间/时区变化后重建全部闹钟。
+ * 开机、应用更新、精确闹钟授权或系统时间/时区变化后重建全部闹钟。
  * AlarmManager 注册的是绝对时间，必须在时区变化后重新计算本地响铃时间。
  */
 class BootReceiver : BroadcastReceiver() {
@@ -40,6 +41,7 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
+            AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON"
         )

@@ -29,7 +29,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AlarmOff
 import androidx.compose.material.icons.filled.Headphones
@@ -235,6 +237,7 @@ private fun RingContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 28.dp, vertical = 64.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -352,7 +355,7 @@ private fun RingContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        // 系统“媒体音量安全”会在耳机输出过大时自动压低；以下两个入口分别应对“本次强制拉满”与“永久关闭”
+        if (!viaHeadphone) return@Column
         Spacer(Modifier.height(2.dp))
         val ctx = LocalContext.current
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
