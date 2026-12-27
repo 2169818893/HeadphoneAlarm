@@ -2,8 +2,10 @@ package com.headphonealarm.ui.ring
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.UserManager
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -79,9 +81,14 @@ class AlarmRingActivity : ComponentActivity() {
         enableEdgeToEdge()
         showOverLockScreen()
 
+        // 重启后首次解锁前，主题所在的用户存储尚不可读。
+        val unlocked = getSystemService(UserManager::class.java).isUserUnlocked
         setContent {
-            val themeKey by alarmApp.settingsRepository.themeKey.collectAsStateWithLifecycle(AppTheme.DEFAULT.key)
-            HeadphoneAlarmTheme(theme = AppTheme.fromKey(themeKey)) {
+            val theme = if (unlocked) {
+                val key by alarmApp.settingsRepository.themeKey.collectAsStateWithLifecycle(AppTheme.DEFAULT.key)
+                AppTheme.fromKey(key)
+            } else AppTheme.DEFAULT
+            HeadphoneAlarmTheme(theme = theme) {
                 val ringState by AlarmRingService.state.collectAsStateWithLifecycle()
                 val backdrop = LocalAppBackdrop.current
                 var hasShownRing by remember { mutableStateOf(false) }
@@ -179,23 +186,15 @@ class AlarmRingActivity : ComponentActivity() {
     }
 
     companion object {
-        /**
-         * 由 [com.headphonealarm.receiver.AlarmReceiver] 直接拉起全屏响铃界面。
-         *
-         * 作为前台服务 fullScreenIntent 的兜底：部分 ROM（尤其小米/HyperOS）会拦截
-         * 通知的全屏意图，但精确闹钟触发的广播允许直接从后台启动 Activity。
-         */
+        // 通知和广播可能同时打开响铃页，复用 singleInstance，避免清掉正在亮屏的窗口。
+        fun ringIntent(context: Context, alarmId: Long): Intent =
+            Intent(context, AlarmRingActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                .setData(Uri.parse("hpalarm://ring/$alarmId"))
+                .putExtra(AlarmRingService.EXTRA_ALARM_ID, alarmId)
+
         fun launchFromAlarm(context: Context, alarmId: Long) {
-            runCatching {
-                val intent = Intent(context, AlarmRingActivity::class.java)
-                    .addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                    )
-                    .putExtra(AlarmRingService.EXTRA_ALARM_ID, alarmId)
-                context.startActivity(intent)
-            }
+            runCatching { context.startActivity(ringIntent(context, alarmId)) }
         }
     }
 }

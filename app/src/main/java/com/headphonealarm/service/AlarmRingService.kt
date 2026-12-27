@@ -179,6 +179,7 @@ class AlarmRingService : Service() {
     private fun beginRinging(request: FireRequest, prepared: Deferred<AlarmItem?>? = null) {
         currentFire = request
         loadingAlarmId = request.id
+        acquireWakeLock()
         // 读盘/触发记账由应用持有，即使服务在加载途中销毁也须完成下次排程。
         val fire = prepared ?: app.prepareQueuedFire(request.id, request.isSnooze, request.snoozeAt)
         currentPrepared = fire
@@ -191,8 +192,7 @@ class AlarmRingService : Service() {
             snoozeMinutes = 0,
             actionsEnabled = false
         )
-        // 同步持锁并先进入前台；不能等待协程读盘，否则息屏时可能挂起或超 5 秒。
-        acquireWakeLock()
+        // 先发全屏闹钟通知，再等待异步读盘完成。
         val foregroundStarted = runCatching { startForegroundPlaceholder(request.id) }
             .onFailure { Log.e(TAG, "无法启动响铃前台服务 id=${request.id}，停止播放", it) }
             .isSuccess
@@ -215,11 +215,7 @@ class AlarmRingService : Service() {
                 val item = fired?.takeIf { snapshot ->
                     val current = app.alarmRepository.getById(alarmId)
                     current != null && (current.enabled || current.consumedByFire) &&
-                        current.copy(
-                            enabled = snapshot.enabled,
-                            consumedByFire = snapshot.consumedByFire,
-                            snoozedUntil = snapshot.snoozedUntil
-                        ) == snapshot
+                        current.matchesFire(snapshot)
                 }
                 if (item == null) {
                     Log.w(TAG, "闹钟不存在、已禁用或贪睡已取消 id=$alarmId，服务退出")
@@ -267,7 +263,8 @@ class AlarmRingService : Service() {
     }
 
     private fun handlePlayerState(item: AlarmItem, state: HeadphoneAlarmPlayer.State) {
-        Log.i(TAG, "播放状态: $state")
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive
+        Log.i(TAG, "播放状态 id=${item.id} $state interactive=$interactive")
         when (state) {
             is HeadphoneAlarmPlayer.State.Playing -> publish(
                 item,
@@ -304,28 +301,33 @@ class AlarmRingService : Service() {
         _state.value = current.copy(volumeProgress = progress)
     }
 
-    /** 占位前台通知，保证服务在 5 秒内进入前台状态 */
-    private fun startForegroundPlaceholder(alarmId: Long) {
+    /**
+     * 由 CHANNEL_RING 关闭通知声音。AndroidX 的 setSilent(true) 会创建仅提醒摘要的
+     * 静音分组，SystemUI 会拦截分组内这条闹钟的全屏意图。
+     */
+    private fun ringNotification(alarmId: Long): NotificationCompat.Builder {
         val contentIntent = PendingIntent.getActivity(
             this,
             REQUEST_CONTENT,
-            Intent(this, AlarmRingActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                .setData(Uri.parse("hpalarm://ring/$alarmId"))
-                .putExtra(EXTRA_ALARM_ID, alarmId),
+            AlarmRingActivity.ringIntent(this, alarmId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = NotificationCompat.Builder(this, AlarmApp.CHANNEL_RING)
+        return NotificationCompat.Builder(this, AlarmApp.CHANNEL_RING)
             .setSmallIcon(R.drawable.ic_stat_alarm)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText("闹钟即将响起…")
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
-            .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)
             .setFullScreenIntent(contentIntent, true)
+    }
+
+    private fun startForegroundPlaceholder(alarmId: Long) {
+        val notification = ringNotification(alarmId)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("闹钟即将响起…")
             .build()
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
     }
@@ -465,32 +467,14 @@ class AlarmRingService : Service() {
     // endregion
 
     private fun buildNotification(item: AlarmItem, status: String): Notification {
-        val contentIntent = PendingIntent.getActivity(
-            this,
-            REQUEST_CONTENT,
-            Intent(this, AlarmRingActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                .setData(Uri.parse("hpalarm://ring/${item.id}"))
-                .putExtra(EXTRA_ALARM_ID, item.id),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val title = buildString {
             append(item.timeText())
             if (item.label.isNotBlank()) append(" · ").append(item.label)
         }
 
-        return NotificationCompat.Builder(this, AlarmApp.CHANNEL_RING)
-            .setSmallIcon(R.drawable.ic_stat_alarm)
+        return ringNotification(item.id)
             .setContentTitle(title)
             .setContentText(status)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOngoing(true)
-            .setSilent(true)
-            .setContentIntent(contentIntent)
-            .setFullScreenIntent(contentIntent, true)
             .addAction(0, "贪睡 ${item.snoozeMinutes} 分钟", servicePendingIntent(REQUEST_SNOOZE, ACTION_SNOOZE, item.id))
             .addAction(0, "关闭", servicePendingIntent(REQUEST_STOP, ACTION_STOP, item.id))
             .build()

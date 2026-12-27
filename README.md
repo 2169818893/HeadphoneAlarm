@@ -75,6 +75,7 @@ Android 的 `setPreferredDevice` 只是「偏好」而非「强制」，系统�
 - 6 套主题：极光、赛博朋克、安卓原生、动漫、海洋、森林，每套含独立配色与背景画布（渐变 / 光斑 / 装饰动画）
 - 全屏响铃界面：锁屏直接展示，显示音量渐强进度条，提供贪睡与关闭按钮
 - 开机 / 应用更新 / 系统时间或时区变化后自动重排全部闹钟
+- 支持 Direct Boot，手机重启后首次解锁前也能恢复已启用的闹钟和有效贪睡
 - 「使用最大音量」按钮：响铃时用户点按后重新抬升媒体音量（Android 的媒体音量安全保护会监听耳机实际输出分贝并自动压低，App 无法用 API 绕过，只能在用户真实点击后重新抬升）
 
 ## 技术栈
@@ -82,7 +83,7 @@ Android 的 `setPreferredDevice` 只是「偏好」而非「强制」，系统�
 - **Kotlin 1.9.24** + **Jetpack Compose**（Material 3，BOM 2024.06.00）
 - **Navigation Compose** 单 Activity 架构
 - **DataStore Preferences** + **kotlinx.serialization** 做轻量持久化（整表 JSON 存储，读多写少，避免引入数据库层）
-- **AlarmManager.setAlarmClock** 精确闹钟，无权限时退化为 `set(RTC_WAKEUP)`
+- **AlarmManager.setAlarmClock** 精确闹钟，缺少精确权限时使用 `setAndAllowWhileIdle(RTC_WAKEUP, …)`，触发时间可能延迟
 - **前台服务**（`mediaPlayback` 类型）承载播放与通知，响铃期间持有 `PARTIAL_WAKE_LOCK`
 - 无第三方 UI 库、无 DI 框架，`Application` 作为轻量依赖容器
 
@@ -146,7 +147,9 @@ python tools/generate_tones.py
 - **精确闹钟**（Android 12+）：`SCHEDULE_EXACT_ALARM`，未授权时只能使用非精确闹钟
 - **通知权限**（Android 13+）：`POST_NOTIFICATIONS`
 - **全屏通知**（Android 14+）：`USE_FULL_SCREEN_INTENT`，用于锁屏弹出响铃界面
-- **关闭电池优化**：国内定制 ROM（MIUI / HyperOS / EMUI / ColorOS 等）在电池优化开启时会限制后台唤醒，可能延迟甚至拦截闹钟。小米机型还需在应用详情页额外放开自启动与省电策略
+- **自启动与后台耗电**：首页为 vivo / iQOO、OPPO / 一加 / realme、华为 / 荣耀和小米系列提供对应指引。请按机型在系统设置中允许自启动、后台活动和锁屏通知，并关闭对耳机闹钟的电池优化。
+
+**升级后请打开一次应用**，确认下一次响铃时间。重启后首次解锁前，闹钟按原有耳机策略提醒，临时使用内置铃声「晨曦」和默认主题。首次解锁后同步一次性闹钟的触发状态和贪睡时间，后续响铃恢复原有设置。使用蓝牙耳机时请确认重启后耳机已重新连接。
 
 **关于音量**：Android 的「媒体音量安全 / 降低过大音量」会监听耳机实际输出分贝并自动压低，这是系统级行为，App 无法用 API 绕过。若响铃音量被系统压低，需在系统「声音」设置中关闭该保护。
 

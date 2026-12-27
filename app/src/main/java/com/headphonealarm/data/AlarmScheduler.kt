@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.first
  * 负责把闹钟写入系统 AlarmManager。
  *
  * 优先使用 [AlarmManager.setAlarmClock]，它是最可靠的精确闹钟接口，
- * 并且会在系统状态栏显示下一次闹钟图标；无精确闹钟权限时退化为普通精确闹钟。
+ * 并且会在系统状态栏显示下一次闹钟图标。缺少精确权限时使用非精确唤醒闹钟。
  */
 class AlarmScheduler(private val context: Context) {
 
@@ -34,17 +34,16 @@ class AlarmScheduler(private val context: Context) {
         if (!alarm.enabled) {
             return cancel(alarm)
         }
-        val triggerAt = alarm.nextTriggerTime()
-        return setExact(triggerAt, triggerPendingIntent(alarm, snooze = false))
+        return register(alarm, alarm.nextTriggerTime())
     }
 
     /** 使用持久化的绝对时间注册贪睡，开机恢复不能从恢复时刻重新计时。 */
     fun scheduleSnooze(alarm: AlarmItem, triggerAt: Long, snoozeToken: Long = triggerAt): Boolean =
-        setExact(triggerAt, triggerPendingIntent(alarm, snooze = true, snoozeAt = snoozeToken))
+        register(alarm, triggerAt, snoozeToken)
 
     /** 立即触发（调试 / 预览用） */
     fun triggerNow(alarm: AlarmItem): Boolean =
-        setExact(System.currentTimeMillis() + 800L, triggerPendingIntent(alarm, snooze = false))
+        register(alarm, System.currentTimeMillis() + 800L)
 
     fun cancel(alarm: AlarmItem): Boolean {
         val regularCancelled = cancelRegular(alarm)
@@ -52,9 +51,16 @@ class AlarmScheduler(private val context: Context) {
         return regularCancelled && snoozeCancelled
     }
 
-    fun cancelSnooze(alarm: AlarmItem): Boolean = runCatching {
-        alarmManager.cancel(triggerPendingIntent(alarm, snooze = true))
-    }.onFailure { Log.e(TAG, "贪睡取消失败 id=${alarm.id}", it) }.isSuccess
+    fun cancelSnooze(alarm: AlarmItem): Boolean = cancelTrigger(alarm, snooze = true)
+
+    fun cancelRegular(alarm: AlarmItem): Boolean = cancelTrigger(alarm, snooze = false)
+
+    private fun cancelTrigger(alarm: AlarmItem, snooze: Boolean): Boolean = runCatching {
+        PendingIntent.getBroadcast(
+            context, alarm.id.toInt(), triggerIntent(alarm, snooze),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.let { alarmManager.cancel(it) }
+    }.onFailure { Log.e(TAG, "取消闹钟失败 id=${alarm.id} snooze=$snooze", it) }.isSuccess
 
     /** 取消全部已注册闹钟并依据当前列表重建 */
     suspend fun rescheduleAll(repository: AlarmRepository): Set<Long> {
@@ -62,9 +68,8 @@ class AlarmScheduler(private val context: Context) {
         repository.alarms.first().forEach { alarm ->
             // 列表恢复/开机重排只处理普通闹钟：一次性闹钟触发后会显示关闭，
             // 但用户刚安排的贪睡仍应保留，不能因为回到主页就抹掉。
-            val cancelled = cancelRegular(alarm)
-            val scheduled = !alarm.enabled || schedule(alarm)
-            if (!cancelled || !scheduled) failed.add(alarm.id)
+            val updated = if (alarm.enabled) schedule(alarm) else cancelRegular(alarm)
+            if (!updated) failed.add(alarm.id)
         }
         return failed
     }
@@ -73,16 +78,24 @@ class AlarmScheduler(private val context: Context) {
     fun nextTriggerAmong(alarms: List<AlarmItem>): Long? =
         alarms.filter { it.enabled }.minOfOrNull { it.nextTriggerTime() }
 
-    private fun setExact(triggerAt: Long, pendingIntent: PendingIntent): Boolean {
+    private fun register(alarm: AlarmItem, triggerAt: Long, snoozeToken: Long? = null): Boolean {
         return runCatching {
             val exact = canScheduleExact()
+            val intent = triggerIntent(alarm, snooze = snoozeToken != null)
+                .putExtra(AlarmReceiver.EXTRA_TRIGGER_AT, triggerAt)
+            if (snoozeToken != null) intent.putExtra(AlarmReceiver.EXTRA_SNOOZE_AT, snoozeToken)
+            // UPDATE_CURRENT 只替换 extras。重建广播才能使旧版闹钟也带上前台投递标记。
+            val pendingIntent = PendingIntent.getBroadcast(
+                context, alarm.id.toInt(), intent,
+                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
             if (exact) {
                 alarmManager.setAlarmClock(
                     AlarmManager.AlarmClockInfo(triggerAt, showIntent()),
                     pendingIntent
                 )
             } else {
-                alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
             }
             Log.i(TAG, "闹钟已注册 exact=$exact triggerAt=$triggerAt (${java.util.Date(triggerAt)})")
         }.onFailure {
@@ -100,26 +113,15 @@ class AlarmScheduler(private val context: Context) {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    /** 使用 data URI + requestCode 双保险，保证每条闹钟拥有独立的 PendingIntent */
-    fun cancelRegular(alarm: AlarmItem): Boolean = runCatching {
-        alarmManager.cancel(triggerPendingIntent(alarm, snooze = false))
-    }.onFailure { Log.e(TAG, "闹钟取消失败 id=${alarm.id}", it) }.isSuccess
-
-    private fun triggerPendingIntent(alarm: AlarmItem, snooze: Boolean, snoozeAt: Long = 0L): PendingIntent {
-        val intent = Intent(context, AlarmReceiver::class.java).apply {
+    private fun triggerIntent(alarm: AlarmItem, snooze: Boolean): Intent =
+        Intent(context, AlarmReceiver::class.java).apply {
+            // 普通闹钟和贪睡在息屏时都需要优先投递。
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
             // 保留普通闹钟的旧 PendingIntent 身份，升级后仍可取消旧闹钟。
             action = if (snooze) AlarmReceiver.ACTION_SNOOZE_FIRE else AlarmReceiver.ACTION_FIRE
             data = Uri.parse("hpalarm://alarm/${alarm.id}")
             putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarm.id)
-            if (snooze && snoozeAt > 0L) putExtra(AlarmReceiver.EXTRA_SNOOZE_AT, snoozeAt)
         }
-        return PendingIntent.getBroadcast(
-            context,
-            alarm.id.toInt(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
 
     private companion object {
         const val TAG = "AlarmScheduler"

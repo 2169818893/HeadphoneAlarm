@@ -37,6 +37,7 @@ class BootReceiver : BroadcastReceiver() {
     private companion object {
         const val TAG = "BootReceiver"
         val TRIGGER_ACTIONS = setOf(
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,

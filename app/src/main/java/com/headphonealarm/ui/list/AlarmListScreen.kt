@@ -111,7 +111,7 @@ fun AlarmListScreen(
     val now = rememberTickingNow()
     val headphone = rememberHeadphoneConnected()
     val deviceSummary = rememberAudioOutputSummary()
-    val isXiaomi = remember { AlarmPermissions.isXiaomi() }
+    val startupGuide = remember { AlarmPermissions.startupGuide() }
     var refreshKey by remember { mutableIntStateOf(0) }
 
     val exactAlarmGranted = remember(refreshKey) { AlarmPermissions.canScheduleExactAlarms(context) }
@@ -219,9 +219,10 @@ fun AlarmListScreen(
                 }
             }
 
-            if (isXiaomi) {
+            if (startupGuide != null) {
                 item {
-                    XiaomiNotice(
+                    StartupNotice(
+                        guide = startupGuide,
                         onOpenSettings = {
                             AlarmPermissions.openSettingsSafely(
                                 context,
@@ -690,45 +691,32 @@ private fun PermissionAction(text: String, onClick: () -> Unit) {
     }
 }
 
-/**
- * 小米 / HyperOS 专项引导。
- *
- * 小米的「自启动」「省电策略」「后台弹出界面」「锁屏显示」是独立于安卓标准权限的，
- * 缺任意一项都可能导致到点不响、不弹界面，是小米上闹钟类应用最常见的“失效”原因。
- */
 @Composable
-private fun XiaomiNotice(onOpenSettings: () -> Unit) {
+private fun StartupNotice(guide: AlarmPermissions.StartupGuide, onOpenSettings: () -> Unit) {
     GlassCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.Headphones, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "小米 / HyperOS 必做设置",
+                    "${guide.title} 自启动设置",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    "缺任意一项都可能导致到点不响、不弹界面",
+                    "息屏后响铃延迟时，可在系统设置中搜索以下选项。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
         Spacer(Modifier.height(8.dp))
-        Text(
-            text = "在「应用信息」页里逐项开启：\n" +
-                "① 自启动 → 允许\n" +
-                "② 省电策略 → 无限制\n" +
-                "③ 后台弹出界面 → 允许（锁屏弹出闹钟的关键）\n" +
-                "④ 锁屏显示 → 允许\n" +
-                "⑤ 蓝牙耳机需在响铃前保持已连接",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        guide.steps.forEach { step ->
+            Text(step, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Spacer(Modifier.height(6.dp))
         TextButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
-            Text("打开应用信息页去设置", color = MaterialTheme.colorScheme.primary)
+            Text("打开应用信息", color = MaterialTheme.colorScheme.primary)
         }
     }
 }

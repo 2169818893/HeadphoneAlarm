@@ -105,12 +105,8 @@ class AlarmOperations(
         if (fired.repeatDays.isEmpty()) {
             // The user may have pressed snooze before this asynchronous accounting runs.
             // Ignore only that bookkeeping field, not an actual edit or manual toggle.
-            if (current.copy(
-                    snoozedUntil = fired.snoozedUntil,
-                    consumedByFire = fired.consumedByFire
-                ) == fired && current.enabled
-            ) {
-                repository.upsert(current.copy(enabled = false, consumedByFire = true))
+            if (current.enabled && fired.enabled && current.matchesFire(fired)) {
+                repository.markFired(current.id)
                 reportSchedule(current.id, scheduler.cancelRegular(current))
             }
         } else if (current.enabled) {
@@ -128,12 +124,7 @@ class AlarmOperations(
     /** Store first, then register. Roll back a failed registration so no phantom snooze is shown. */
     suspend fun snooze(fired: AlarmItem): Long? = committed {
         val current = repository.getById(fired.id) ?: return@committed null
-        if (current.copy(
-                enabled = fired.enabled,
-                snoozedUntil = fired.snoozedUntil,
-                consumedByFire = fired.consumedByFire
-            ) != fired || (!current.enabled && !current.consumedByFire)
-        ) {
+        if (!current.matchesFire(fired) || (!current.enabled && !current.consumedByFire)) {
             return@committed null
         }
         val until = System.currentTimeMillis() + fired.snoozeMinutes.coerceIn(1, 60) * 60_000L

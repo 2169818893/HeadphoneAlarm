@@ -82,15 +82,39 @@ object AlarmPermissions {
     fun batteryOptimizationListIntent(): Intent =
         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
 
-    /** 是否为小米 / 红米 / POCO / 黑鲨等 MIUI・HyperOS 设备 */
-    fun isXiaomi(): Boolean {
-        val manufacturer = Build.MANUFACTURER.lowercase()
-        val brand = Build.BRAND.lowercase()
-        val marks = listOf("xiaomi", "redmi", "poco", "blackshark")
-        return marks.any { manufacturer.contains(it) || brand.contains(it) }
+    data class StartupGuide(val title: String, val steps: List<String>)
+
+    /** 厂商自启动开关没有统一的 Android 查询接口，按设备给出设置关键词。 */
+    fun startupGuide(): StartupGuide? {
+        val device = (Build.BRAND + " " + Build.MANUFACTURER).lowercase()
+        fun matches(vararg brands: String) = brands.any { it in device }
+
+        return when {
+            matches("vivo", "iqoo") -> StartupGuide("vivo / iQOO", listOf(
+                "在设置中搜索「自启动」，允许耳机闹钟自启动。",
+                "在「后台耗电管理」中允许后台高耗电。",
+                "在权限管理中允许后台弹出界面，并开启锁屏通知。"
+            ))
+            matches("oppo", "oneplus", "realme", "oplus") -> StartupGuide("OPPO / 一加 / realme", listOf(
+                "在「自启动管理」中允许耳机闹钟自启动。",
+                "在「耗电管理」中允许后台活动。",
+                "允许锁屏通知和后台弹出界面。"
+            ))
+            matches("huawei", "honor") -> StartupGuide("华为 / 荣耀", listOf(
+                "在「应用启动管理」中找到耳机闹钟，关闭自动管理。",
+                "在手动管理中允许自启动、关联启动和后台活动。",
+                "在通知管理中开启锁屏通知。"
+            ))
+            matches("xiaomi", "redmi", "poco", "blackshark", "black shark") -> StartupGuide("小米 / HyperOS", listOf(
+                "在应用信息中允许自启动。",
+                "将省电策略设为「无限制」。",
+                "在其他权限中允许后台弹出界面和锁屏显示。"
+            ))
+            else -> null
+        }
     }
 
-    /** 打开本应用的系统详情页（小米用户在此进入自启动/省电策略/后台弹出界面等） */
+    /** 打开本应用的系统详情页。 */
     fun appDetailsIntent(context: Context): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
             .setData(Uri.fromParts("package", context.packageName, null))

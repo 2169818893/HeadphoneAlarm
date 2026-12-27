@@ -1,16 +1,24 @@
 package com.headphonealarm.data
 
 import android.content.Context
+import android.os.UserManager
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 
 private val Context.alarmDataStore: DataStore<Preferences> by preferencesDataStore(name = "alarm_store")
 
@@ -19,14 +27,27 @@ private val Context.alarmDataStore: DataStore<Preferences> by preferencesDataSto
  */
 class AlarmRepository(private val context: Context) {
 
+    // 显式指定设备加密目录，避免 preferencesDataStore 委托切回 applicationContext。
+    private val bootStore = PreferenceDataStoreFactory.create {
+        val device = context.createDeviceProtectedStorageContext()
+        File(device.noBackupFilesDir, "boot_alarms.preferences_pb")
+    }
+    private val storageLock = Mutex()
+    private var syncedAfterUnlock = false
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
     /** 全量闹钟列表（按时间排序） */
-    val alarms: Flow<List<AlarmItem>> = context.alarmDataStore.data
-        .map { prefs -> decode(prefs[KEY_ALARMS]) }
+    val alarms: Flow<List<AlarmItem>> = flow {
+        val store = storageLock.withLock { currentStore() }
+        emitAll(store.data.map { prefs ->
+            val rows = decode(prefs[KEY_ALARMS])
+            if (store === bootStore) rows.map { it.forDirectBoot() } else rows
+        })
+    }
 
     suspend fun getById(id: Long): AlarmItem? =
         alarms.first().firstOrNull { it.id == id }
@@ -38,18 +59,56 @@ class AlarmRepository(private val context: Context) {
 
     suspend fun remove(id: Long) = mutate { list -> list.filterNot { it.id == id } }
 
-    suspend fun setEnabled(id: Long, enabled: Boolean) = mutate { list ->
-        list.map { if (it.id == id) it.copy(enabled = enabled) else it }
+    suspend fun markFired(id: Long) = mutate { list ->
+        list.map { if (it.id == id) it.copy(enabled = false, consumedByFire = true) else it }
     }
 
     suspend fun setSnoozedUntil(id: Long, until: Long?) = mutate { list ->
         list.map { if (it.id == id) it.copy(snoozedUntil = until) else it }
     }
 
-    private suspend fun mutate(block: (List<AlarmItem>) -> List<AlarmItem>) {
-        context.alarmDataStore.edit { prefs ->
-            val current = decode(prefs[KEY_ALARMS])
-            prefs[KEY_ALARMS] = json.encodeToString(block(current).sortedForDisplay())
+    private suspend fun mutate(block: (List<AlarmItem>) -> List<AlarmItem>) = storageLock.withLock {
+        val store = currentStore()
+        val saved = store.edit { prefs ->
+            val next = block(decode(prefs[KEY_ALARMS])).sortedForDisplay()
+            prefs[KEY_ALARMS] = json.encodeToString(next)
+            if (store === bootStore) prefs[BOOT_CHANGED] = true
+        }
+        if (store !== bootStore) updateBootCopy(saved)
+    }
+
+    // 每次操作都检查解锁状态。响铃服务可能从开机一直运行到用户解锁后。
+    private suspend fun currentStore(): DataStore<Preferences> {
+        if (syncedAfterUnlock) return context.alarmDataStore
+        if (!context.getSystemService(UserManager::class.java).isUserUnlocked) return bootStore
+
+        val userStore = context.alarmDataStore
+        val boot = bootStore.data.first()
+        val saved = if (boot[BOOT_CHANGED] == true) {
+            val states = decode(boot[KEY_ALARMS]).associateBy { it.id }
+            userStore.edit { prefs ->
+                val merged = decode(prefs[KEY_ALARMS]).map { alarm ->
+                    val state = states[alarm.id] ?: return@map alarm
+                    // 首次解锁前只会改变触发和贪睡状态，保留原来的标签及铃声。
+                    alarm.copy(enabled = state.enabled, consumedByFire = state.consumedByFire,
+                        snoozedUntil = state.snoozedUntil)
+                }
+                prefs[KEY_ALARMS] = json.encodeToString(merged)
+            }
+        } else userStore.data.first()
+        // 兼容覆盖安装，第一次读取旧版闹钟时建立开机副本。
+        updateBootCopy(saved)
+        syncedAfterUnlock = true
+        return userStore
+    }
+
+    private suspend fun updateBootCopy(saved: Preferences) {
+        val rows = decode(saved[KEY_ALARMS])
+            .filter { it.enabled || it.snoozedUntil != null }
+            .map { it.forDirectBoot() }
+        bootStore.edit { prefs ->
+            prefs[KEY_ALARMS] = json.encodeToString(rows)
+            prefs.remove(BOOT_CHANGED)
         }
     }
 
@@ -64,6 +123,7 @@ class AlarmRepository(private val context: Context) {
         sortedWith(compareBy({ it.hour }, { it.minute }))
 
     private companion object {
+        val BOOT_CHANGED = booleanPreferencesKey("changed_before_unlock")
         val KEY_ALARMS = stringPreferencesKey("alarms_json")
     }
 }

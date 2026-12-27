@@ -50,8 +50,24 @@ data class AlarmItem(
     /** 已安排的贪睡目标时间；与普通重复闹钟可以同时存在。 */
     val snoozedUntil: Long? = null,
     /** 区分触发后自动关闭的一次性闹钟与用户手动关闭的闹钟。 */
-    val consumedByFire: Boolean = false
+    val consumedByFire: Boolean = false,
+    @kotlinx.serialization.Transient val beforeUnlock: Boolean = false
 ) {
+
+    /** 首次解锁前只保留排程及响铃选项，标签、自定义文件名和 URI 留在用户存储。 */
+    internal fun forDirectBoot(): AlarmItem = copy(
+        label = "", ringtoneName = "", ringtoneUri = null, beforeUnlock = true
+    )
+
+    /** 触发和操作之间可能发生首次解锁。此时只比较当时可读的配置。 */
+    internal fun matchesFire(fired: AlarmItem): Boolean {
+        val current = if (fired.beforeUnlock) forDirectBoot() else this
+        return current.copy(
+            enabled = fired.enabled,
+            consumedByFire = fired.consumedByFire,
+            snoozedUntil = fired.snoozedUntil
+        ) == fired
+    }
 
     /** 原始贪睡时刻，也是广播的匹配令牌；过期太久的记录不再补响。 */
     fun activeSnoozeTime(from: Long = System.currentTimeMillis()): Long? =

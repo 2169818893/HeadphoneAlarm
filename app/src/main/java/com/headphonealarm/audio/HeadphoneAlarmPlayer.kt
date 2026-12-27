@@ -204,7 +204,10 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             .setUsage(usage)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
-        val primaryUri = resolveUri(alarm)
+        // 重启后首次解锁前，系统默认铃声和私人文件可能不可用。
+        val primaryUri = if (alarm.beforeUnlock) {
+            Uri.parse(BuiltInTones.uriFor(context, BuiltInTones.ALL.first()))
+        } else resolveUri(alarm)
         val player = runCatching { createPlayer(device, attributes, primaryUri) }
             .recoverCatching { first ->
                 // 自定义铃声文件可能因备份恢复/换机/被系统清理而丢失：回退系统默认铃声，
@@ -256,8 +259,9 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             attachRoutingGuard(player)
             registerNoisyReceiver()
             watchForDisconnect()
-            // 由路由巡检确认后才开始出声
             startRouteMonitor(player, alarm)
+            // 息屏时回调可能延迟。已经路由到耳机就立即渐强，否则继续静音等待。
+            confirmHeadphoneRoute(player, alarm)
         } else {
             startVolumeRamp(player, alarm)
             if (mediaPlayer === player) {
