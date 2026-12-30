@@ -99,7 +99,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -383,10 +382,10 @@ fun AlarmEditScreen(
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = if (state.volumeRampSeconds == 0) {
-                            "渐强已关闭，响铃会直接从起始音量跳到最高音量，容易惊扰耳朵。"
+                            "渐强已关闭，试听和响铃都会直接使用设定的最高音量。"
                         } else {
-                            "响铃从 ${state.rampStartPercent}% 开始，在 ${state.volumeRampSeconds} 秒内平缓升到 " +
-                                "${state.maxVolumePercent}%。音量按听感匀速上升，不会前几秒突然变响。"
+                            "试听和响铃都从 ${state.rampStartPercent}% 开始，在 ${state.volumeRampSeconds} 秒内" +
+                                "逐渐升到 ${state.maxVolumePercent}%。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (state.volumeRampSeconds == 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
@@ -599,7 +598,6 @@ private fun SliderRow(
 
 private const val DEFAULT_KEY = "__default__"
 private const val CUSTOM_KEY = "__custom__"
-private const val PREVIEW_DURATION_MS = 6_000L
 private val SNOOZE_OPTIONS = listOf(1, 5, 10, 15)
 private val AUTO_STOP_OPTIONS = listOf(5, 10, 15, 30)
 
@@ -673,7 +671,6 @@ class AlarmEditViewModel(
 
     private var enabled: Boolean = true
     private var previewPlayer: HeadphoneAlarmPlayer? = null
-    private var previewJob: kotlinx.coroutines.Job? = null
 
     /** 本次编辑会话导入的自定义铃声 URI；离开页面时清理其中未保存的，避免私有目录只增不减 */
     private val sessionImportedUris = mutableListOf<String>()
@@ -838,23 +835,9 @@ class AlarmEditViewModel(
         previewingKey = key
         _message.value = null
 
-        // 先布置收尾任务：播放失败的回调是同步触发的
-        previewJob = viewModelScope.launch {
-            delay(PREVIEW_DURATION_MS)
-            if (previewingKey == key) stopPreview()
-        }
-
-        player.start(
-            alarm = current.toAlarmItem(id = -1L, enabled = true).copy(
-                ringtoneUri = uri,
-                vibrate = false,
-                // 试听铃声时不渐强，直接听到完整音色
-                volumeRampSeconds = 0,
-                // 试听固定只走耳机；正式响铃会遵从用户选择的无耳机外放策略
-                headphoneOnly = true,
-                noHeadphoneAction = NoHeadphoneAction.WAIT
-            ),
-            onState = { state -> reportPreviewState(state) }
+        player.startPreview(
+            alarm = current.toAlarmItem(id = -1L, enabled = true).copy(ringtoneUri = uri),
+            onState = ::reportPreviewState
         )
     }
 
@@ -868,13 +851,15 @@ class AlarmEditViewModel(
             is HeadphoneAlarmPlayer.State.WaitingHeadphone ->
                 "试听：${state.reason}"
             is HeadphoneAlarmPlayer.State.Playing -> null
+            HeadphoneAlarmPlayer.State.Idle -> {
+                stopPreview()
+                null
+            }
             else -> _message.value
         }
     }
 
     fun stopPreview() {
-        previewJob?.cancel()
-        previewJob = null
         previewPlayer?.release()
         previewPlayer = null
         previewingKey = null

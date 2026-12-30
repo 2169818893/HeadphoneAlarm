@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -32,7 +33,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.pow
 
 /**
  * 闹钟播放器：耳机模式仅在确认实际路由为耳机后出声；用户选择外放策略时可使用扬声器。
@@ -74,9 +74,10 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     private var routingListener: AudioRouting.OnRoutingChangedListener? = null
     private var focusRequest: AudioFocusRequest? = null
     private var rampJob: Job? = null
+    private var previewTimeout: Job? = null
     private var routeMonitorJob: Job? = null
     /** 只有实际输出设备被验证为耳机时，才允许向播放器写入非零增益。 */
-    private var headphoneRouteConfirmed = false
+    private var confirmedHeadphone: AudioDeviceInfo? = null
     /** 允许扬声器是显式策略，而不是通过首选设备是否为空来推断。 */
     private var headphoneMode = false
 
@@ -147,32 +148,45 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         }
     }
 
+    /** 试听从实际出声时计时，渐强完成后留两秒听目标音量。 */
+    fun startPreview(alarm: AlarmItem, onState: (State) -> Unit) {
+        val preview = alarm.forPreview()
+        val playTimeMs = (VolumeRamp(preview).durationMs + 2_000L).coerceAtLeast(6_000L)
+        var playing: Boolean? = null
+        start(preview, onState = { state ->
+            val isPlaying = state is State.Playing
+            if ((isPlaying || state is State.WaitingHeadphone) && playing != isPlaying) {
+                playing = isPlaying
+                previewTimeout?.cancel()
+                previewTimeout = scope.launch {
+                    delay(if (isPlaying) playTimeMs else 6_000L)
+                    stop()
+                }
+            }
+            onState(state)
+        })
+    }
+
     /** 停止播放并释放全部资源（震动、音频焦点、监听器） */
     fun stop() = stopInternal(notify = true)
 
     /**
-     * 用户在响铃界面点按后调用：跳过渐强，把播放器增益直接推到目标音量。
-     *
-     * 媒体音量在响铃开始时已抬到系统上限；此按钮主要应对 Android 的
-     * “媒体音量安全”（监听耳机实际输出分贝并自动压低，App 无法用 API 绕过），
-     * 只在用户真实点击后重新抬升（相当于系统要求的那次“手动确认”）。若仍被
-     * 压低，需用户到系统“声音 → 媒体音量安全/降低过大音量”里关闭该保护。
+     * 用户主动跳过渐强时才请求最大媒体音量，播放器增益仍受该闹钟的上限约束。
      */
     fun boostToMaxVolume() {
         val mp = mediaPlayer ?: return
+        val item = alarm ?: return
+        if (!headphoneMode) return
         if (!safeToOutput(mp)) {
             muteUnsafeRoute(mp)
             return
         }
-        if (!headphoneMode) return // 扬声器模式使用闹钟音量流，不能修改媒体流音量
-        raiseMediaVolumeToMax()
-        val targetGain = percentToGain((alarm?.maxVolumePercent ?: 100) / 100f)
         rampJob?.cancel()
-        if (!safeToOutput(mp)) {
-            muteUnsafeRoute(mp)
-            return
+        val ramp = VolumeRamp(item)
+        // 先撤掉低档位补偿，再请求最大媒体音量，避免两者短暂叠加。
+        if (applyVolumeStep(mp, ramp.at(ramp.durationMs), null)) {
+            createMediaRamp(null)?.boostToMax()
         }
-        if (setPlaybackVolume(mp, targetGain)) emitVolume(1f)
     }
 
     /** 服务销毁时调用，不可再次使用 */
@@ -251,7 +265,6 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             }
 
         requestFocus(attributes)
-        // 走媒体流时只有确认实际路由是耳机，才抬升系统媒体音量。
         if (alarm.vibrate) startVibration()
 
         if (enforceHeadphone) {
@@ -271,29 +284,44 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     }
 
     /**
-     * 走媒体流（耳机响铃）时把媒体音量临时抬到系统最大值，停止后恢复原值。
-     *
-     * 原理：实际听感响度 = 系统媒体音量 × 播放器增益。媒体音量往往停在用户
-     * 平时听歌的水平（可能只有一半），若不抬满，渐强爬得再高也会被它封顶，
-     * 「上限 50% 以上」的设置永远无法实现。抬满之后，响度完全由播放器增益
-     * （即音量上限百分比，已按 dB 感知映射）决定，跨设备一致且渐强全程有效。
+     * 记录本次渐强对应的耳机和媒体档位。只在需要升档时读写系统音量。
      */
-    private fun raiseMediaVolumeToMax() {
-        val route = connectedRouteId() ?: return
-        runCatching {
-            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            if (max <= 0) return
-            val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+    private fun createMediaRamp(ramp: VolumeRamp?): MediaVolumeRamp? {
+        val device = confirmedHeadphone ?: return null
+        val route = device.id
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || connectedRouteId() != route) return null
+        return runCatching {
+            val stream = AudioManager.STREAM_MUSIC
+            val max = audioManager.getStreamMaxVolume(stream)
+            val current = audioManager.getStreamVolume(stream)
+            if (max <= 0) return null
             mediaVolumeOverride.observe(current, route)
-            if (current >= max) return
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0)
-            // Android may silently clamp a safe-media-volume write. Track only its actual
-            // effect; never restore a failed write or a volume set on a different route.
-            if (connectedRouteId() == route) {
-                val after = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                mediaVolumeOverride.recordIncrease(current, after, route)
+            // 按本次预计达到的媒体档位计算一次，避免播放器和系统同时衰减目标音量。
+            val correction = if (ramp == null) 0f else runCatching {
+                val end = maxOf(current, MediaVolumeRamp.levelFor(ramp.target.toFloat(), max))
+                ramp.endCorrectionDb(
+                    audioManager.getStreamVolumeDb(stream, max, device.type),
+                    audioManager.getStreamVolumeDb(stream, end, device.type)
+                )
+            }.getOrDefault(0f)
+            MediaVolumeRamp(max, current, correction) { expected, target ->
+                increaseMediaVolume(route, expected, target)
             }
-        }.onFailure { Log.w(TAG, "抬升媒体音量被系统拒绝", it) }
+        }.onFailure { Log.w(TAG, "读取媒体音量失败", it) }.getOrNull()
+    }
+
+    private fun increaseMediaVolume(route: Int, expected: Int, target: Int): Boolean {
+        return runCatching {
+            val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (connectedRouteId() != route) return false
+            mediaVolumeOverride.observe(current, route)
+            if (current != expected) return false
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            val after = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (connectedRouteId() != route) return false
+            mediaVolumeOverride.recordIncrease(current, after, route)
+            after == target
+        }.onFailure { Log.w(TAG, "抬升媒体音量被系统拒绝", it) }.getOrDefault(false)
     }
 
     private fun restoreMediaVolume() {
@@ -308,7 +336,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     private fun connectedRouteId(): Int? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         return runCatching {
-        mediaPlayer?.routedDevice?.takeIf(detector::isConnectedHeadphone)?.id
+            mediaPlayer?.routedDevice?.takeIf(detector::isConnectedHeadphone)?.id
         }.getOrNull()
     }
 
@@ -357,48 +385,36 @@ class HeadphoneAlarmPlayer(private val context: Context) {
             ?: Settings.System.DEFAULT_ALARM_ALERT_URI
 
     /**
-     * 音量由小到大缓慢爬升，保护听力。
-     *
-     * 关键点：人耳感知的音量近似与振幅的**对数**成正比，若按振幅线性增长，
-     * 前几秒会突然变响、之后又几乎听不出变化。因此这里用指数插值
-     * `v(t) = start · (target/start)^(t/T)`，让分贝值匀速上升，
-     * 听感上才是真正平缓的「从小到大」。
+     * 首帧先应用起始音量，再按单调时钟取样，避免每次调度的耗时累积。
      */
     private fun startVolumeRamp(player: MediaPlayer, alarm: AlarmItem) {
         rampJob?.cancel()
+        val ramp = VolumeRamp(alarm)
+        val media = if (headphoneMode) createMediaRamp(ramp) else null
+        if (!applyVolumeStep(player, ramp.at(0), media) || ramp.durationMs == 0L) return
 
-        // 百分比必须先经 percentToGain 换算成线性增益，不能直接当 setVolume 用
-        val targetGain = percentToGain(alarm.maxVolumePercent / 100f)
-        val rampSeconds = alarm.volumeRampSeconds.coerceIn(0, MAX_RAMP_SECONDS)
-        val fromGain = percentToGain(alarm.rampStartPercent / 100f).coerceAtMost(targetGain)
-
-        if (!safeToOutput(player)) {
-            muteUnsafeRoute(player)
-            return
-        }
-        if (rampSeconds == 0 || fromGain >= targetGain) {
-            if (setPlaybackVolume(player, targetGain)) emitVolume(1f)
-            return
-        }
-
-        if (!setPlaybackVolume(player, fromGain)) return
-        emitVolume(0f)
-
+        val startedAt = SystemClock.elapsedRealtime()
         rampJob = scope.launch {
-            val steps = rampSeconds * STEPS_PER_SECOND
-            val ratio = targetGain / fromGain
-            repeat(steps) { index ->
-                delay(STEP_INTERVAL_MS)
-                if (!safeToOutput(player)) {
-                    muteUnsafeRoute(player)
-                    return@launch
-                }
-                val progress = (index + 1).toFloat() / steps
-                val volume = fromGain * ratio.pow(progress)
-                if (!setPlaybackVolume(player, volume)) return@launch
-                emitVolume(progress)
+            var elapsed = 0L
+            while (isActive && elapsed < ramp.durationMs) {
+                delay(minOf(STEP_INTERVAL_MS, ramp.durationMs - elapsed))
+                elapsed = SystemClock.elapsedRealtime() - startedAt
+                if (!applyVolumeStep(player, ramp.at(elapsed), media)) return@launch
             }
         }
+    }
+
+    private fun applyVolumeStep(player: MediaPlayer, step: VolumeRamp.Step, media: MediaVolumeRamp?): Boolean {
+        if (mediaPlayer !== player) return false
+        // 升档时会校验耳机，升档完成后还要确认音频没有切到其他输出。
+        val gain = media?.advance(step) ?: step.gain()
+        if (!safeToOutput(player)) {
+            muteUnsafeRoute(player)
+            return false
+        }
+        if (!setPlaybackVolume(player, gain)) return false
+        emitVolume(step.progress)
+        return true
     }
 
     /** A failed gain change leaves the previous (possibly audible) gain in place. */
@@ -419,26 +435,13 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         )
     }
 
-    /**
-     * 感知音量百分比（0~1）→ MediaPlayer.setVolume 的线性增益。
-     *
-     * 原理：`setVolume` 是线性振幅缩放，把「20%」直接当 0.2 用只衰减约 14dB，
-     * 听感依然非常响；而人耳响度感知与 dB 近似线性，系统音量条的 20% 实际
-     * 对应约 -30dB。因此按 dB 换算：`gain = 10^((p-1)·RANGE_DB/20)`，
-     * RANGE_DB 取 40dB 与主流 ROM 音量曲线跨度一致，使「上限 20%」的
-     * 听感与系统音量条拉到 20% 相当。
-     */
-    private fun percentToGain(percent: Float): Float =
-        10f.pow((percent.coerceIn(MIN_VOLUME_PERCENT, 1f) - 1f) * VOLUME_RANGE_DB / 20f)
-
     private fun emitVolume(progress: Float) {
         volumeListener?.invoke(progress)
     }
 
     private fun safeToOutput(player: MediaPlayer): Boolean =
-        mediaPlayer === player && (!headphoneMode || (headphoneRouteConfirmed &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            detector.isConnectedHeadphone(runCatching { player.routedDevice }.getOrNull())))
+        mediaPlayer === player && (!headphoneMode ||
+            (confirmedHeadphone != null && confirmedHeadphone?.id == connectedRouteId()))
 
     /**
      * 持续校验实际输出设备。
@@ -519,7 +522,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     /** 静音失败时立即销毁音频通道，而非让之前的增益在扬声器上继续播放。 */
     private fun muteUnsafeRoute(player: MediaPlayer): Boolean {
         if (mediaPlayer !== player) return false
-        headphoneRouteConfirmed = false
+        confirmedHeadphone = null
         rampJob?.cancel()
         runCatching { player.setVolume(0f, 0f) }
             .onFailure { error ->
@@ -535,14 +538,14 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     }
 
     private fun confirmHeadphoneRoute(player: MediaPlayer, alarm: AlarmItem) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
-            headphoneRouteConfirmed || mediaPlayer !== player) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || mediaPlayer !== player) return
         val routed = runCatching { player.routedDevice }.getOrNull() ?: return
+        if (confirmedHeadphone?.id == routed.id) return
         if (!detector.isConnectedHeadphone(routed)) return
-        headphoneRouteConfirmed = true
-        raiseMediaVolumeToMax()
+        if (confirmedHeadphone != null && !muteUnsafeRoute(player)) return
+        confirmedHeadphone = routed
         startVolumeRamp(player, alarm)
-        if (!headphoneRouteConfirmed) return
+        if (confirmedHeadphone == null) return
         emit(State.Playing(viaHeadphone = true, deviceName = routed.productName.toString()))
     }
 
@@ -618,7 +621,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         runCatching { mediaPlayer?.release() }
         mediaPlayer = null
         preferredDevice = null
-        headphoneRouteConfirmed = false
+        confirmedHeadphone = null
         abandonFocus()
         deviceRegistration?.release()
         deviceRegistration = null
@@ -674,6 +677,8 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     }
 
     private fun stopInternal(notify: Boolean) {
+        previewTimeout?.cancel()
+        previewTimeout = null
         // 直接清理，不在静音失败后重新注册耳机监听。
         runCatching { mediaPlayer?.setVolume(0f, 0f) }
         restoreMediaVolume()
@@ -685,7 +690,7 @@ class HeadphoneAlarmPlayer(private val context: Context) {
         runCatching { mediaPlayer?.release() }
         mediaPlayer = null
         preferredDevice = null
-        headphoneRouteConfirmed = false
+        confirmedHeadphone = null
         headphoneMode = false
         deviceRegistration?.release()
         deviceRegistration = null
@@ -707,14 +712,6 @@ class HeadphoneAlarmPlayer(private val context: Context) {
     private companion object {
         private const val TAG = "HeadphoneAlarmPlayer"
 
-        /** 音量百分比下限（1%），经 dB 映射后约 -40dB，保证可闻又不惊扰 */
-        const val MIN_VOLUME_PERCENT = 0.01f
-
-        /** 感知音量曲线的总 dB 跨度：100% → 0dB，1% → -40dB */
-        const val VOLUME_RANGE_DB = 40f
-
-        const val MAX_RAMP_SECONDS = 120
-        const val STEPS_PER_SECOND = 20
         const val STEP_INTERVAL_MS = 50L
 
         /** 路由巡检间隔：足够快，能赶在用户被扬声器吵到之前静音 */

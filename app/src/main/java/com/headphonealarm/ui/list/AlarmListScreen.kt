@@ -83,7 +83,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -531,12 +530,12 @@ private fun VolumeSafetyNotice() {
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "蓝牙耳机音量升不满？",
+                    "耳机音量如何渐强？",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    "安卓「媒体音量安全」会在耳机输出过大时自动压低并弹确认，导致渐强卡在中间。",
+                    "闹钟按设定时间渐强。系统媒体音量偏低时，应用会随渐强进度逐档调高。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -544,7 +543,7 @@ private fun VolumeSafetyNotice() {
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            "解决：进系统「声音设置」关闭「媒体音量安全 / 降低过大音量」；响铃界面也有「点按用最大音量」。",
+            "系统音量条只显示媒体档位。点闹钟旁的试听按钮，可以听完整的渐强效果。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -776,9 +775,6 @@ private fun rememberAudioOutputSummary(): String {
     return summary
 }
 
-/** 试听时长，与铃声编辑页保持一致 */
-private const val PREVIEW_DURATION_MS = 6_000L
-
 sealed interface AlarmLoadState {
     data object Loading : AlarmLoadState
     data class Ready(val alarms: List<AlarmItem>) : AlarmLoadState
@@ -802,7 +798,6 @@ class AlarmListViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private var previewPlayer: HeadphoneAlarmPlayer? = null
-    private var previewJob: Job? = null
     var previewingId by mutableLongStateOf(-1L)
         private set
 
@@ -885,23 +880,8 @@ class AlarmListViewModel(application: Application) : AndroidViewModel(applicatio
         previewingId = alarm.id
         _message.value = null
 
-        // 先布置收尾任务：播放失败的回调是同步触发的
-        previewJob = viewModelScope.launch {
-            delay(PREVIEW_DURATION_MS)
-            if (previewingId == alarm.id) stopPreview()
-        }
-
-        player.start(
-            alarm = alarm.copy(
-                enabled = true,
-                vibrate = false,
-                // 出于安全考虑，试听固定只走耳机；闹钟若设了「允许外放」，
-                // 正式响铃会遵从外放配置，但试听仍保持静音等待耳机。
-                headphoneOnly = true,
-                noHeadphoneAction = NoHeadphoneAction.WAIT,
-                // 试听同样演示渐强效果，压缩到 5 秒以便在 6 秒内听完
-                volumeRampSeconds = 5
-            ),
+        player.startPreview(
+            alarm = alarm,
             onState = { state ->
                 when (state) {
                     is HeadphoneAlarmPlayer.State.Failed -> {
@@ -913,6 +893,7 @@ class AlarmListViewModel(application: Application) : AndroidViewModel(applicatio
                         _message.value = "试听：${state.reason}"
 
                     is HeadphoneAlarmPlayer.State.Playing -> _message.value = null
+                    HeadphoneAlarmPlayer.State.Idle -> stopPreview()
                     else -> Unit
                 }
             }
@@ -962,8 +943,6 @@ class AlarmListViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopPreview() {
-        previewJob?.cancel()
-        previewJob = null
         previewPlayer?.release()
         previewPlayer = null
         previewingId = -1L
